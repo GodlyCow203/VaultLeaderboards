@@ -7,17 +7,15 @@ database:
   username: root
   password: "minecraft"
   table-prefix: "vl_"
-  max-connections: 10
   connection-timeout: 5000
   ssl: false
-  auto-reconnect: true
 
   # Cross-server synchronization
   sync:
     enabled: true
     interval-seconds: 30  # How often to sync with database
 
-# Time Period Settings
+# Time Period Settings for the daily_, weekly_ and monthly_ placeholders (database mode only)
 time-periods:
   daily:
     # Time of day when daily leaderboard resets (24-hour format)

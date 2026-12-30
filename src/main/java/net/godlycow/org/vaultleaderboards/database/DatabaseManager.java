@@ -1,76 +1,105 @@
 package net.godlycow.org.vaultleaderboards.database;
 
-import com.zaxxer.hikari.HikariConfig;
-import com.zaxxer.hikari.HikariDataSource;
-import net.godlycow.org.vaultleaderboards.VaultLeaderboards;
+import net.godlycow.org.vaultleaderboards.LeaderboardSnapshot.Entry;
 
-import java.sql.*;
-import java.util.*;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.logging.Level;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
+/**
+ * Blocking MySQL access over one connection, reopened when it drops. Never call this from the server thread.
+ */
 public class DatabaseManager {
-    private final VaultLeaderboards plugin;
+    private static final int CHUNK = 500;
+    private static final int NAME_LENGTH = 16;
+    private static final BigDecimal MAX_BALANCE = new BigDecimal("999999999999999999.99");
+    /** Longest month plus a day, so monthly boards always have their full history. */
+    private static final long HISTORY_MILLIS = TimeUnit.DAYS.toMillis(32);
+    private static final long CLEANUP_INTERVAL_NANOS = TimeUnit.HOURS.toNanos(1);
+
     private final DatabaseConfig config;
-    private HikariDataSource dataSource;
-    private boolean connected = false;
+    private final String balances;
+    private final String history;
+    private Connection connection;
+    private long lastCleanup = System.nanoTime() - CLEANUP_INTERVAL_NANOS;
 
-    private final Map<UUID, PlayerBalance> localCache = new ConcurrentHashMap<>();
-
-    public DatabaseManager(VaultLeaderboards plugin, DatabaseConfig config) {
-        this.plugin = plugin;
+    public DatabaseManager(DatabaseConfig config) throws SQLException {
         this.config = config;
-    }
-
-    public boolean connect() {
-        if (!config.isEnabled()) {
-            plugin.getLogger().info("Database disabled, using local storage only.");
-            return false;
-        }
-
+        this.balances = config.tablePrefix() + "balances";
+        this.history = config.tablePrefix() + "balance_history";
         try {
-            HikariConfig hikariConfig = new HikariConfig();
-            hikariConfig.setJdbcUrl(config.getJdbcUrl());
-            hikariConfig.setUsername(config.getUsername());
-            hikariConfig.setPassword(config.getPassword());
-            hikariConfig.setMaximumPoolSize(config.getMaxConnections());
-            hikariConfig.setConnectionTimeout(config.getConnectionTimeout());
-            hikariConfig.setPoolName("VaultLeaderboardsPool");
-
-            hikariConfig.addDataSourceProperty("cachePrepStmts", "true");
-            hikariConfig.addDataSourceProperty("prepStmtCacheSize", "250");
-            hikariConfig.addDataSourceProperty("prepStmtCacheSqlLimit", "2048");
-            hikariConfig.addDataSourceProperty("useServerPrepStmts", "true");
-
-            dataSource = new HikariDataSource(hikariConfig);
-
+            Class.forName("com.mysql.cj.jdbc.Driver");
+        } catch (ClassNotFoundException e) {
+            throw new SQLException("This server does not include the MySQL driver", e);
+        }
+        try {
             createTables();
-            connected = true;
-            plugin.getLogger().info("Successfully connected to MySQL database!");
-            return true;
+        } catch (SQLException e) {
+            close();
+            throw e;
+        }
+    }
 
-        } catch (Exception e) {
-            plugin.getLogger().log(Level.SEVERE, "Failed to connect to MySQL database!", e);
-            connected = false;
+    private Connection connection() throws SQLException {
+        if (connection == null || !connection.isValid(3)) {
+            close();
+            connection = DriverManager.getConnection(config.url(), config.username(), config.password());
+        }
+        return connection;
+    }
+
+    public synchronized void close() {
+        if (connection == null) return;
+        try {
+            connection.close();
+        } catch (SQLException ignored) {
+            // Already broken, nothing left to release.
+        }
+        connection = null;
+    }
+
+    public synchronized boolean isReachable() {
+        try {
+            connection();
+            return true;
+        } catch (SQLException e) {
             return false;
         }
     }
 
-    public void disconnect() {
-        if (dataSource != null && !dataSource.isClosed()) {
-            dataSource.close();
-            plugin.getLogger().info("Database connection closed.");
+    private interface Work {
+        void run(Connection conn) throws SQLException;
+    }
+
+    private void transaction(Work work) throws SQLException {
+        Connection conn = connection();
+        try {
+            conn.setAutoCommit(false);
+            work.run(conn);
+            conn.commit();
+            conn.setAutoCommit(true);
+        } catch (SQLException | RuntimeException e) {
+            close(); // Rolls back
+            throw e;
         }
-        connected = false;
     }
 
     private void createTables() throws SQLException {
-        String balancesTable = getTableName("balances");
-        String historyTable = getTableName("balance_history");
-
-        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
-            stmt.execute(String.format("""
+        try (Statement stmt = connection().createStatement()) {
+            stmt.execute("""
                 CREATE TABLE IF NOT EXISTS %s (
                     uuid VARCHAR(36) PRIMARY KEY,
                     player_name VARCHAR(16) NOT NULL,
@@ -80,9 +109,8 @@ public class DatabaseManager {
                     INDEX idx_balance (balance DESC),
                     INDEX idx_last_seen (last_seen)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-                """, balancesTable));
-
-            stmt.execute(String.format("""
+                """.formatted(balances));
+            stmt.execute("""
                 CREATE TABLE IF NOT EXISTS %s (
                     id INT AUTO_INCREMENT PRIMARY KEY,
                     uuid VARCHAR(36) NOT NULL,
@@ -93,498 +121,150 @@ public class DatabaseManager {
                     INDEX idx_uuid_timestamp (uuid, timestamp),
                     INDEX idx_timestamp (timestamp)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-                """, historyTable));
+                """.formatted(history));
         }
     }
 
-    public CompletableFuture<Void> updateBalance(UUID uuid, String playerName, double balance) {
-        return CompletableFuture.runAsync(() -> {
-            if (!connected) {
-                localCache.put(uuid, new PlayerBalance(uuid, playerName, balance, System.currentTimeMillis()));
-                return;
-            }
+    /** Adds players the database has never seen, leaving existing rows alone. */
+    public synchronized void insertMissing(Collection<Entry> entries) throws SQLException {
+        if (!entries.isEmpty()) transaction(conn -> insert(conn, entries));
+    }
 
-            String sql = String.format(
-                    "INSERT INTO %s (uuid, player_name, balance, last_seen) VALUES (?, ?, ?, ?) " +
-                            "ON DUPLICATE KEY UPDATE player_name = ?, balance = ?, last_seen = ?",
-                    getTableName("balances")
-            );
-
-            try (Connection conn = dataSource.getConnection();
-                 PreparedStatement ps = conn.prepareStatement(sql)) {
-
-                long now = System.currentTimeMillis();
-                ps.setString(1, uuid.toString());
-                ps.setString(2, playerName);
-                ps.setDouble(3, balance);
+    private void insert(Connection conn, Collection<Entry> entries) throws SQLException {
+        String sql = "INSERT IGNORE INTO " + balances + " (uuid, player_name, balance, last_seen) VALUES (?, ?, ?, ?)";
+        long now = System.currentTimeMillis();
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            int batched = 0;
+            for (Entry entry : entries) {
+                ps.setString(1, entry.uuid().toString());
+                ps.setString(2, columnName(entry.name()));
+                ps.setBigDecimal(3, money(entry.balance()));
                 ps.setLong(4, now);
-                ps.setString(5, playerName);
-                ps.setDouble(6, balance);
-                ps.setLong(7, now);
-
-                ps.executeUpdate();
-
-                localCache.put(uuid, new PlayerBalance(uuid, playerName, balance, now));
-
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to update balance for " + playerName, e);
-                localCache.put(uuid, new PlayerBalance(uuid, playerName, balance, System.currentTimeMillis()));
+                ps.addBatch();
+                if (++batched % CHUNK == 0) ps.executeBatch();
             }
-        });
+            ps.executeBatch();
+        }
     }
 
-    public CompletableFuture<Map<UUID, PlayerBalance>> getTopBalances(int limit, int offset) {
-        return CompletableFuture.supplyAsync(() -> {
-            Map<UUID, PlayerBalance> result = new LinkedHashMap<>();
-
-            if (!connected) {
-                localCache.values().stream()
-                        .sorted((a, b) -> Double.compare(b.getBalance(), a.getBalance()))
-                        .skip(offset)
-                        .limit(limit)
-                        .forEach(pb -> result.put(pb.getUuid(), pb));
-                return result;
+    /** Stores current balances and records every change in the history table. */
+    public synchronized void saveBalances(List<Entry> entries) throws SQLException {
+        for (int i = 0; i < entries.size(); i += CHUNK) {
+            List<Entry> chunk = entries.subList(i, Math.min(i + CHUNK, entries.size()));
+            Map<UUID, Stored> stored = fetch(connection(), chunk);
+            List<Entry> added = new ArrayList<>();
+            List<Entry> changed = new ArrayList<>();
+            for (Entry entry : chunk) {
+                Stored old = stored.get(entry.uuid());
+                if (old == null) added.add(entry);
+                else if (!old.matches(entry)) changed.add(entry);
             }
+            if (added.isEmpty() && changed.isEmpty()) continue;
+            transaction(conn -> {
+                insert(conn, added);
+                update(conn, changed, stored);
+            });
+        }
+    }
 
-            String sql = String.format(
-                    "SELECT uuid, player_name, balance, last_seen FROM %s ORDER BY balance DESC LIMIT ? OFFSET ?",
-                    getTableName("balances")
-            );
+    private record Stored(String name, BigDecimal balance) {
+        boolean matches(Entry entry) {
+            return name.equals(columnName(entry.name())) && balance.compareTo(money(entry.balance())) == 0;
+        }
+    }
 
-            try (Connection conn = dataSource.getConnection();
-                 PreparedStatement ps = conn.prepareStatement(sql)) {
+    private void update(Connection conn, List<Entry> entries, Map<UUID, Stored> stored) throws SQLException {
+        // Matching on the old balance means two servers seeing the same change only record it once.
+        String update = "UPDATE " + balances + " SET player_name = ?, balance = ?, last_seen = ? WHERE uuid = ? AND balance = ?";
+        String record = "INSERT INTO " + history + " (uuid, old_balance, new_balance, change_amount, timestamp) VALUES (?, ?, ?, ?, ?)";
+        long now = System.currentTimeMillis();
+        try (PreparedStatement updatePs = conn.prepareStatement(update);
+             PreparedStatement recordPs = conn.prepareStatement(record)) {
+            for (Entry entry : entries) {
+                BigDecimal old = stored.get(entry.uuid()).balance();
+                BigDecimal balance = money(entry.balance());
 
-                ps.setInt(1, limit);
-                ps.setInt(2, offset);
-                ResultSet rs = ps.executeQuery();
+                updatePs.setString(1, columnName(entry.name()));
+                updatePs.setBigDecimal(2, balance);
+                updatePs.setLong(3, now);
+                updatePs.setString(4, entry.uuid().toString());
+                updatePs.setBigDecimal(5, old);
+                if (updatePs.executeUpdate() == 0 || old.compareTo(balance) == 0) continue;
 
+                recordPs.setString(1, entry.uuid().toString());
+                recordPs.setBigDecimal(2, old);
+                recordPs.setBigDecimal(3, balance);
+                recordPs.setBigDecimal(4, balance.subtract(old));
+                recordPs.setLong(5, now);
+                recordPs.executeUpdate();
+            }
+        }
+    }
+
+    private Map<UUID, Stored> fetch(Connection conn, List<Entry> entries) throws SQLException {
+        String marks = String.join(",", Collections.nCopies(entries.size(), "?"));
+        Map<UUID, Stored> result = new HashMap<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT uuid, player_name, balance FROM " + balances + " WHERE uuid IN (" + marks + ")")) {
+            for (int i = 0; i < entries.size(); i++) {
+                ps.setString(i + 1, entries.get(i).uuid().toString());
+            }
+            try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    PlayerBalance pb = new PlayerBalance(
-                            UUID.fromString(rs.getString("uuid")),
-                            rs.getString("player_name"),
-                            rs.getDouble("balance"),
-                            rs.getLong("last_seen")
-                    );
-                    result.put(pb.getUuid(), pb);
+                    result.put(UUID.fromString(rs.getString(1)), new Stored(rs.getString(2), rs.getBigDecimal(3)));
                 }
-
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to fetch top balances", e);
-                return getTopBalancesFromCache(limit, offset);
             }
-
-            return result;
-        });
-    }
-
-    public Map<UUID, PlayerBalance> getTopBalancesSync(int limit, int offset) {
-        Map<UUID, PlayerBalance> result = new LinkedHashMap<>();
-
-        if (!connected) {
-            localCache.values().stream()
-                    .sorted((a, b) -> Double.compare(b.getBalance(), a.getBalance()))
-                    .skip(offset)
-                    .limit(limit)
-                    .forEach(pb -> result.put(pb.getUuid(), pb));
-            return result;
         }
-
-        String sql = String.format(
-                "SELECT uuid, player_name, balance, last_seen FROM %s ORDER BY balance DESC LIMIT ? OFFSET ?",
-                getTableName("balances")
-        );
-
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-
-            ps.setInt(1, limit);
-            ps.setInt(2, offset);
-            ResultSet rs = ps.executeQuery();
-
-            while (rs.next()) {
-                PlayerBalance pb = new PlayerBalance(
-                        UUID.fromString(rs.getString("uuid")),
-                        rs.getString("player_name"),
-                        rs.getDouble("balance"),
-                        rs.getLong("last_seen")
-                );
-                result.put(pb.getUuid(), pb);
-            }
-
-        } catch (SQLException e) {
-            plugin.getLogger().log(Level.WARNING, "Failed to fetch top balances sync", e);
-            return getTopBalancesFromCache(limit, offset);
-        }
-
         return result;
     }
 
-    public CompletableFuture<Optional<PlayerBalance>> getPlayerBalance(UUID uuid) {
-        return CompletableFuture.supplyAsync(() -> {
-            if (!connected) {
-                return Optional.ofNullable(localCache.get(uuid));
+    public synchronized List<Entry> loadBalances() throws SQLException {
+        List<Entry> result = new ArrayList<>();
+        try (Statement stmt = connection().createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT uuid, player_name, balance FROM " + balances)) {
+            while (rs.next()) {
+                result.add(new Entry(UUID.fromString(rs.getString(1)), rs.getString(2), rs.getDouble(3)));
             }
-
-            String sql = String.format(
-                    "SELECT uuid, player_name, balance, last_seen FROM %s WHERE uuid = ?",
-                    getTableName("balances")
-            );
-
-            try (Connection conn = dataSource.getConnection();
-                 PreparedStatement ps = conn.prepareStatement(sql)) {
-
-                ps.setString(1, uuid.toString());
-                ResultSet rs = ps.executeQuery();
-
-                if (rs.next()) {
-                    return Optional.of(new PlayerBalance(
-                            UUID.fromString(rs.getString("uuid")),
-                            rs.getString("player_name"),
-                            rs.getDouble("balance"),
-                            rs.getLong("last_seen")
-                    ));
-                }
-
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to fetch player balance", e);
-            }
-
-            return Optional.ofNullable(localCache.get(uuid));
-        });
+        }
+        return result;
     }
 
-    public Optional<PlayerBalance> getPlayerBalanceSync(UUID uuid) {
-        if (!connected) {
-            return Optional.ofNullable(localCache.get(uuid));
-        }
-
-        String sql = String.format(
-                "SELECT uuid, player_name, balance, last_seen FROM %s WHERE uuid = ?",
-                getTableName("balances")
-        );
-
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-
-            ps.setString(1, uuid.toString());
-            ResultSet rs = ps.executeQuery();
-
-            if (rs.next()) {
-                return Optional.of(new PlayerBalance(
-                        UUID.fromString(rs.getString("uuid")),
-                        rs.getString("player_name"),
-                        rs.getDouble("balance"),
-                        rs.getLong("last_seen")
-                ));
-            }
-
-        } catch (SQLException e) {
-            plugin.getLogger().log(Level.WARNING, "Failed to fetch player balance sync", e);
-        }
-
-        return Optional.ofNullable(localCache.get(uuid));
-    }
-
-    public CompletableFuture<Integer> getPlayerRank(UUID uuid) {
-        return CompletableFuture.supplyAsync(() -> {
-            if (!connected) {
-                return getPlayerRankFromCache(uuid);
-            }
-
-            String sql = String.format(
-                    "SELECT COUNT(*) + 1 as `rank` FROM %s WHERE balance > (SELECT balance FROM %s WHERE uuid = ?)",
-                    getTableName("balances"), getTableName("balances")
-            );
-
-            try (Connection conn = dataSource.getConnection();
-                 PreparedStatement ps = conn.prepareStatement(sql)) {
-
-                ps.setString(1, uuid.toString());
-                ResultSet rs = ps.executeQuery();
-
-                if (rs.next()) {
-                    return rs.getInt("rank");
-                }
-
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to get player rank", e);
-            }
-
-            return getPlayerRankFromCache(uuid);
-        });
-    }
-
-    public int getPlayerRankSync(UUID uuid) {
-        if (!connected) {
-            return getPlayerRankFromCache(uuid);
-        }
-
-        String sql = String.format(
-                "SELECT COUNT(*) + 1 as `rank` FROM %s WHERE balance > (SELECT balance FROM %s WHERE uuid = ?)",
-                getTableName("balances"), getTableName("balances")
-        );
-
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-
-            ps.setString(1, uuid.toString());
-            ResultSet rs = ps.executeQuery();
-
-            if (rs.next()) {
-                return rs.getInt("rank");
-            }
-
-        } catch (SQLException e) {
-            plugin.getLogger().log(Level.WARNING, "Failed to get player rank sync", e);
-        }
-
-        return getPlayerRankFromCache(uuid);
-    }
-
-    public CompletableFuture<Double> getServerAverage() {
-        return CompletableFuture.supplyAsync(() -> {
-            if (!connected) {
-                return localCache.values().stream()
-                        .mapToDouble(PlayerBalance::getBalance)
-                        .average()
-                        .orElse(0.0);
-            }
-
-            String sql = String.format(
-                    "SELECT AVG(balance) as average FROM %s",
-                    getTableName("balances")
-            );
-
-            try (Connection conn = dataSource.getConnection();
-                 Statement stmt = conn.createStatement();
-                 ResultSet rs = stmt.executeQuery(sql)) {
-
-                if (rs.next()) {
-                    return rs.getDouble("average");
-                }
-
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to get server average", e);
-            }
-
-            return localCache.values().stream()
-                    .mapToDouble(PlayerBalance::getBalance)
-                    .average()
-                    .orElse(0.0);
-        });
-    }
-
-    public double getServerAverageSync() {
-        if (!connected) {
-            return localCache.values().stream()
-                    .mapToDouble(PlayerBalance::getBalance)
-                    .average()
-                    .orElse(0.0);
-        }
-
-        String sql = String.format(
-                "SELECT AVG(balance) as average FROM %s",
-                getTableName("balances")
-        );
-
-        try (Connection conn = dataSource.getConnection();
-             Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery(sql)) {
-
-            if (rs.next()) {
-                return rs.getDouble("average");
-            }
-
-        } catch (SQLException e) {
-            plugin.getLogger().log(Level.WARNING, "Failed to get server average sync", e);
-        }
-
-        return localCache.values().stream()
-                .mapToDouble(PlayerBalance::getBalance)
-                .average()
-                .orElse(0.0);
-    }
-
-    public CompletableFuture<Map<UUID, PlayerBalance>> getActivePlayers(long minLastSeen) {
-        return CompletableFuture.supplyAsync(() -> {
-            Map<UUID, PlayerBalance> result = new HashMap<>();
-
-            if (!connected) {
-                localCache.forEach((uuid, pb) -> {
-                    if (pb.getLastSeen() >= minLastSeen) {
-                        result.put(uuid, pb);
-                    }
-                });
-                return result;
-            }
-
-            String sql = String.format(
-                    "SELECT uuid, player_name, balance, last_seen FROM %s WHERE last_seen >= ?",
-                    getTableName("balances")
-            );
-
-            try (Connection conn = dataSource.getConnection();
-                 PreparedStatement ps = conn.prepareStatement(sql)) {
-
-                ps.setLong(1, minLastSeen);
-                ResultSet rs = ps.executeQuery();
-
+    /** @return players by total money gained since the given time; the entry balance is the amount gained */
+    public synchronized List<Entry> topEarners(long sinceMillis, int limit) throws SQLException {
+        String sql = """
+            SELECT h.uuid, b.player_name, SUM(h.change_amount) AS total_earned
+            FROM %s h JOIN %s b ON h.uuid = b.uuid
+            WHERE h.timestamp >= ? AND h.change_amount > 0
+            GROUP BY h.uuid, b.player_name
+            ORDER BY total_earned DESC LIMIT ?
+            """.formatted(history, balances);
+        List<Entry> result = new ArrayList<>();
+        try (PreparedStatement ps = connection().prepareStatement(sql)) {
+            ps.setLong(1, sinceMillis);
+            ps.setInt(2, limit);
+            try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    PlayerBalance pb = new PlayerBalance(
-                            UUID.fromString(rs.getString("uuid")),
-                            rs.getString("player_name"),
-                            rs.getDouble("balance"),
-                            rs.getLong("last_seen")
-                    );
-                    result.put(pb.getUuid(), pb);
+                    result.add(new Entry(UUID.fromString(rs.getString(1)), rs.getString(2), rs.getDouble(3)));
                 }
-
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to get active players", e);
             }
-
-            return result;
-        });
+        }
+        return result;
     }
 
-    public CompletableFuture<List<BalanceChange>> getTopEarners(int days, int limit) {
-        return CompletableFuture.supplyAsync(() -> {
-            List<BalanceChange> result = new ArrayList<>();
-
-            if (!connected) return result;
-
-            long cutoff = System.currentTimeMillis() - (days * 24 * 60 * 60 * 1000L);
-
-            String sql = String.format("""
-                SELECT h.uuid, b.player_name, SUM(h.change_amount) as total_earned 
-                FROM %s h JOIN %s b ON h.uuid = b.uuid 
-                WHERE h.timestamp >= ? AND h.change_amount > 0 
-                GROUP BY h.uuid, b.player_name 
-                ORDER BY total_earned DESC LIMIT ?
-                """, getTableName("balance_history"), getTableName("balances"));
-
-            try (Connection conn = dataSource.getConnection();
-                 PreparedStatement ps = conn.prepareStatement(sql)) {
-
-                ps.setLong(1, cutoff);
-                ps.setInt(2, limit);
-                ResultSet rs = ps.executeQuery();
-
-                while (rs.next()) {
-                    result.add(new BalanceChange(
-                            UUID.fromString(rs.getString("uuid")),
-                            rs.getString("player_name"),
-                            rs.getDouble("total_earned")
-                    ));
-                }
-
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to get top earners", e);
-            }
-
-            return result;
-        });
-    }
-
-    public CompletableFuture<Void> recordBalanceChange(UUID uuid, double oldBalance, double newBalance) {
-        return CompletableFuture.runAsync(() -> {
-            if (!connected) return;
-
-            String sql = String.format(
-                    "INSERT INTO %s (uuid, old_balance, new_balance, change_amount, timestamp) VALUES (?, ?, ?, ?, ?)",
-                    getTableName("balance_history")
-            );
-
-            try (Connection conn = dataSource.getConnection();
-                 PreparedStatement ps = conn.prepareStatement(sql)) {
-
-                ps.setString(1, uuid.toString());
-                ps.setDouble(2, oldBalance);
-                ps.setDouble(3, newBalance);
-                ps.setDouble(4, newBalance - oldBalance);
-                ps.setLong(5, System.currentTimeMillis());
-                ps.executeUpdate();
-
-                cleanupOldHistory(conn);
-
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to record balance change", e);
-            }
-        });
-    }
-
-    private void cleanupOldHistory(Connection conn) throws SQLException {
-        long cutoff = System.currentTimeMillis() - (30L * 24 * 60 * 60 * 1000);
-        String sql = String.format("DELETE FROM %s WHERE timestamp < ?", getTableName("balance_history"));
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setLong(1, cutoff);
+    public synchronized void cleanupHistory() throws SQLException {
+        if (System.nanoTime() - lastCleanup < CLEANUP_INTERVAL_NANOS) return;
+        try (PreparedStatement ps = connection().prepareStatement("DELETE FROM " + history + " WHERE timestamp < ?")) {
+            ps.setLong(1, System.currentTimeMillis() - HISTORY_MILLIS);
             ps.executeUpdate();
         }
+        lastCleanup = System.nanoTime();
     }
 
-    private Map<UUID, PlayerBalance> getTopBalancesFromCache(int limit, int offset) {
-        Map<UUID, PlayerBalance> result = new LinkedHashMap<>();
-        localCache.values().stream()
-                .sorted((a, b) -> Double.compare(b.getBalance(), a.getBalance()))
-                .skip(offset)
-                .limit(limit)
-                .forEach(pb -> result.put(pb.getUuid(), pb));
-        return result;
+    private static BigDecimal money(double balance) {
+        return BigDecimal.valueOf(balance).setScale(2, RoundingMode.HALF_UP).min(MAX_BALANCE).max(MAX_BALANCE.negate());
     }
 
-    private int getPlayerRankFromCache(UUID uuid) {
-        PlayerBalance target = localCache.get(uuid);
-        if (target == null) return -1;
-
-        return (int) localCache.values().stream()
-                .filter(pb -> pb.getBalance() > target.getBalance())
-                .count() + 1;
-    }
-
-    private String getTableName(String table) {
-        return config.getTablePrefix() + table;
-    }
-
-    public boolean isConnected() {
-        return connected;
-    }
-
-    public Map<UUID, PlayerBalance> getLocalCache() {
-        return new HashMap<>(localCache);
-    }
-
-    public static class PlayerBalance {
-        private final UUID uuid;
-        private final String playerName;
-        private final double balance;
-        private final long lastSeen;
-
-        public PlayerBalance(UUID uuid, String playerName, double balance, long lastSeen) {
-            this.uuid = uuid;
-            this.playerName = playerName;
-            this.balance = balance;
-            this.lastSeen = lastSeen;
-        }
-
-        public UUID getUuid() { return uuid; }
-        public String getPlayerName() { return playerName; }
-        public double getBalance() { return balance; }
-        public long getLastSeen() { return lastSeen; }
-    }
-
-    public static class BalanceChange {
-        private final UUID uuid;
-        private final String playerName;
-        private final double amount;
-
-        public BalanceChange(UUID uuid, String playerName, double amount) {
-            this.uuid = uuid;
-            this.playerName = playerName;
-            this.amount = amount;
-        }
-
-        public UUID getUuid() { return uuid; }
-        public String getPlayerName() { return playerName; }
-        public double getAmount() { return amount; }
+    private static String columnName(String name) {
+        return name.length() > NAME_LENGTH ? name.substring(0, NAME_LENGTH) : name;
     }
 }

@@ -1,11 +1,23 @@
 package net.godlycow.org.vaultleaderboards;
 
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
-import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
+import net.godlycow.org.vaultleaderboards.LeaderboardSnapshot.Entry;
+import net.godlycow.org.vaultleaderboards.LeaderboardSnapshot.Ranked;
+import net.kyori.adventure.text.Component;
 import org.bukkit.OfflinePlayer;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 public class LeaderboardPlaceholder extends PlaceholderExpansion {
+   private static final Pattern TOP = Pattern.compile("top_(\\d{1,9})(?:_(name|balance))?");
+   private static final Pattern TOP_EARNER = Pattern.compile("topearner_(\\d{1,9})(?:_(\\d{1,9})d?)?");
+   private static final Pattern PERIOD = Pattern.compile("(daily|weekly|monthly)_(\\d{1,9})");
+   private static final Pattern PLAYER_NAME = Pattern.compile("[a-z0-9_]{3,16}");
+   private static final Pattern KNOWN = Pattern.compile("top_\\d.*|topearner_\\d.*");
+
    private final VaultLeaderboards plugin;
    private final LeaderboardManager manager;
 
@@ -33,49 +45,45 @@ public class LeaderboardPlaceholder extends PlaceholderExpansion {
       return true;
    }
 
-   public String onRequest(OfflinePlayer player, @NotNull String identifier) {
-      if (identifier.startsWith("top_")) {
-         try {
-            int rank = Integer.parseInt(identifier.split("_")[1]);
-            return LegacyComponentSerializer.legacySection().serialize(this.manager.getTopPlayerComponent(rank));
-         } catch (Exception var4) {
-            return "§cInvalid rank";
-         }
-      } else if (identifier.equalsIgnoreCase("server_average")) {
-         return LegacyComponentSerializer.legacySection().serialize(this.manager.getServerAverageComponent());
-      } else if (identifier.startsWith("topearner_")) {
-         try {
-            String[] parts = identifier.split("_");
-            int rank = Integer.parseInt(parts[1]);
-            int days = parts.length > 2 ? Integer.parseInt(parts[2].replace("d", "")) : 7;
-            return LegacyComponentSerializer.legacySection().serialize(this.manager.getTopEarnerComponent(rank, days));
-         } catch (Exception e) {
-            return "§cInvalid format (use topearner_1_7d)";
-         }
-      } else if (identifier.startsWith("daily_")) {
-         try {
-            int rank = Integer.parseInt(identifier.split("_")[1]);
-            return LegacyComponentSerializer.legacySection().serialize(this.manager.getDailyTopEarnerComponent(rank));
-         } catch (Exception e) {
-            return "§cInvalid format (use daily_1)";
-         }
-      } else if (identifier.startsWith("weekly_")) {
-         try {
-            int rank = Integer.parseInt(identifier.split("_")[1]);
-            return LegacyComponentSerializer.legacySection().serialize(this.manager.getWeeklyTopEarnerComponent(rank));
-         } catch (Exception e) {
-            return "§cInvalid format (use weekly_1)";
-         }
-      } else if (identifier.startsWith("monthly_")) {
-         try {
-            int rank = Integer.parseInt(identifier.split("_")[1]);
-            return LegacyComponentSerializer.legacySection().serialize(this.manager.getMonthlyTopEarnerComponent(rank));
-         } catch (Exception e) {
-            return "§cInvalid format (use monthly_1)";
-         }
-      } else {
-         return identifier.matches("^[A-Za-z0-9_]{3,16}$") ?
-                 LegacyComponentSerializer.legacySection().serialize(this.manager.getPlayerRankComponent(identifier)) : null;
+   public String onRequest(OfflinePlayer viewer, @NotNull String identifier) {
+      String id = identifier.toLowerCase(Locale.ROOT);
+      if (id.equals("self_rank") || id.equals("self_balance")) {
+         String name = viewer == null ? null : viewer.getName();
+         Ranked self = name == null ? null : manager.snapshot().find(name);
+         if (self == null) return manager.placeholder("n/a", board -> manager.notAvailable());
+         return id.equals("self_rank") ? String.valueOf(self.rank())
+                 : LeaderboardManager.formatBalance(self.entry().balance());
       }
+      // Not a placeholder and not a possible player name, so leave the text as it is.
+      if (!PLAYER_NAME.matcher(id).matches() && !KNOWN.matcher(id).matches() && manager.snapshot().find(id) == null) {
+         return null;
+      }
+      return manager.placeholder(id, board -> render(board, id));
+   }
+
+   private Component render(LeaderboardSnapshot board, String id) {
+      if (id.equals("server_average")) {
+         return manager.averageLine(board);
+      }
+
+      Matcher matcher = TOP.matcher(id);
+      if (matcher.matches()) {
+         int rank = Integer.parseInt(matcher.group(1));
+         Entry entry = rank > manager.topLimit() ? null : board.at(rank);
+         if (entry == null || matcher.group(2) == null) return manager.topLine(entry, rank);
+         return Component.text(matcher.group(2).equals("name") ? entry.name()
+                 : LeaderboardManager.formatBalance(entry.balance()));
+      }
+      matcher = TOP_EARNER.matcher(id);
+      if (matcher.matches()) {
+         int days = matcher.group(2) == null ? 7 : Integer.parseInt(matcher.group(2));
+         return manager.daysEarnerLine(Integer.parseInt(matcher.group(1)), days);
+      }
+      matcher = PERIOD.matcher(id);
+      if (matcher.matches()) {
+         TimePeriod period = TimePeriod.valueOf(matcher.group(1).toUpperCase(Locale.ROOT));
+         return manager.periodEarnerLine(period, Integer.parseInt(matcher.group(2)));
+      }
+      return manager.playerLine(board.find(id));
    }
 }

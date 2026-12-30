@@ -1,7 +1,7 @@
 name: VaultLeaderboards
-version: 1.7
+version: 1.8
 main: net.godlycow.org.vaultleaderboards.VaultLeaderboards
-api-version: 1.20
+api-version: '1.21'
 author: _GodlyCow
 description: Vault economy leaderboards with PlaceholderAPI support, server average, update checker, and more.
 website: https://github.com/GodlyCow203/VaultLeaderboards
@@ -15,6 +15,9 @@ commands:
       /vaultleaderboards help - Show help
       /vaultleaderboards reload - Reload configuration
       /vaultleaderboards version - Check version and updates
+      /vaultleaderboards status - Show database status
+      /vaultleaderboards sync - Force a database sync
+      /vaultleaderboards top [page] - Show top balances
     aliases: [vl, vleaderboards]
 
 permissions:
@@ -27,6 +30,15 @@ permissions:
   vaultleaderboards.version:
     description: Check plugin version and updates
     default: true
+  vaultleaderboards.top:
+    description: View the top balances
+    default: true
+  vaultleaderboards.status:
+    description: Check the database connection
+    default: op
+  vaultleaderboards.sync:
+    description: Force a database synchronization
+    default: op
   vaultleaderboards.*:
     description: Access to all VaultLeaderboards commands
     default: op
@@ -34,3 +46,6 @@ permissions:
       vaultleaderboards.help: true
       vaultleaderboards.reload: true
       vaultleaderboards.version: true
+      vaultleaderboards.top: true
+      vaultleaderboards.status: true
+      vaultleaderboards.sync: true

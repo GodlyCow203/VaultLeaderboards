@@ -1,158 +1,93 @@
+<div align="center">
+
+<img src=".github/assets/logo.svg" width="245" alt="">
+
 # VaultLeaderboards
 
-A powerful Spigot/Paper plugin that creates economy leaderboards with PlaceholderAPI support, FastStats integration, and real-time updates.
+Balance leaderboards for Paper servers, on top of any Vault economy.<br>Use them in scoreboards, tab lists and holograms through PlaceholderAPI.
 
-## Features
+[Download](https://modrinth.com/plugin/vaultleaderboards) · [Wiki](https://wiki.godlycow.org/vaultleaderboards) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/GodlyCow203/VaultLeaderboards/issues)
 
-✨ **Economy Leaderboards**
-- Display top player balances with PlaceholderAPI
-- Server average balance calculation
-- Per-player rank information
+</div>
 
-⏰ **Time-Period Leaderboards**
-- Daily top earners (resets every day)
-- Weekly top earners (resets every week)
-- Monthly top earners (resets every month)
+## Install
 
-🌐 **FastStats Integration**
-- Real-time data from FastStats.dev
-- Automatic periodic syncing
-- Cloud-based leaderboards
+You need Paper 1.21 or newer (or a fork such as Purpur), Java 21, [Vault](https://www.spigotmc.org/resources/vault.34315/) and an economy plugin that supports it, such as EssentialsX. Install [PlaceholderAPI](https://modrinth.com/plugin/placeholderapi) as well if you want the placeholders.
 
-🗄️ **Cross-Server Support**
-- MySQL/MariaDB database synchronization
-- Multi-server leaderboard sharing
-- Configurable sync intervals
-
-🎨 **PlaceholderAPI Integration**
-- Easy-to-use placeholders for scoreboards, chat, signs, etc.
-- Full MiniMessage color support
-- Customizable display formats
-
-## Installation
-
-1. Download the latest `.jar` from [Releases](https://github.com/GodlyCow203/VaultLeaderboards/releases)
-2. Place it in your `plugins/` folder
-3. Restart your server
-4. Configure `plugins/VaultLeaderboards/config.yml`
-
-## Requirements
-
-- **Vault** (required) - For economy support
-- **PlaceholderAPI** (required) - For placeholder expansion
-- **Paper/Spigot 1.20+** - Server software
-- **Java 21+** - Runtime environment
+Put the jar in `plugins/` and restart. `/vl top` should list your players right away.
 
 ## Placeholders
 
-### General Leaderboards
-```
-%vaultleaderboards_top_1%     - 1st top balancer
-%vaultleaderboards_top_5%     - 5th top balancer
-%vaultleaderboards_server_average% - Server average balance
-```
+They work in any plugin that reads PlaceholderAPI. Change the numbers to get other ranks.
 
-### Time-Period Leaderboards (FastStats)
-```
-%vaultleaderboards_daily_1%   - Top daily earner
-%vaultleaderboards_daily_5%   - 5th daily earner
+| Placeholder | Shows |
+|---|---|
+| `%vaultleaderboards_top_1%` | Richest player, formatted |
+| `%vaultleaderboards_top_1_name%` | Only the name |
+| `%vaultleaderboards_top_1_balance%` | Only the balance |
+| `%vaultleaderboards_Steve%` | Rank and balance of Steve |
+| `%vaultleaderboards_self_rank%` | Rank of the player looking at it |
+| `%vaultleaderboards_self_balance%` | Balance of the player looking at it |
+| `%vaultleaderboards_server_average%` | Average balance on the server |
 
-%vaultleaderboards_weekly_1%  - Top weekly earner
-%vaultleaderboards_weekly_3%  - 3rd weekly earner
+Ranks stop at `settings.top-limit`, which is 10 by default.
 
-%vaultleaderboards_monthly_1% - Top monthly earner
-%vaultleaderboards_monthly_2% - 2nd monthly earner
-```
+### Top earners
 
-### Player Specific
-```
-%vaultleaderboards_playername% - Player rank and balance
-%vaultleaderboards_topearner_1_7d% - 1st earner last 7 days
-```
+These rank players by money gained instead of money owned. They need [MySQL](#mysql), because the plugin keeps the balance history there.
 
-## Configuration
+| Placeholder | Shows |
+|---|---|
+| `%vaultleaderboards_daily_1%` | Top earner today |
+| `%vaultleaderboards_weekly_1%` | Top earner this week |
+| `%vaultleaderboards_monthly_1%` | Top earner this month |
+| `%vaultleaderboards_topearner_1_7d%` | Top earner over the last 7 days (1 to 30) |
 
-### Basic Setup
-```yaml
-database:
-  enabled: false  # Set to true for cross-server support
-  host: localhost
-  port: 3306
-  database: vaultleaderboards
-  username: root
-  password: "minecraft"
-```
-
-### Time Period Reset Times
-```yaml
-time-periods:
-  daily:
-    reset-time: "00:00"    # Midnight UTC
-    timezone: "UTC"
-  
-  weekly:
-    reset-day: "MONDAY"
-    reset-time: "00:00"
-  
-  monthly:
-    reset-day: 1           # First day of month
-    reset-time: "00:00"
-```
-
-### Customize Placeholder Formats
-```yaml
-placeholders:
-  top: "<yellow><rank>. <green><player></green> - <aqua>$<balance>"
-  daily-top: "<yellow><rank>. <green><player></green> <aqua>+$<amount></aqua> (today)"
-  weekly-top: "<yellow><rank>. <green><player></green> <aqua>+$<amount></aqua> (week)"
-  monthly-top: "<yellow><rank>. <green><player></green> <aqua>+$<amount></aqua> (month)"
-```
+All income counts and spending is not subtracted. You can set when each period resets, and in which timezone, under `time-periods`.
 
 ## Commands
 
-```
-/vaultleaderboards help        - Show help message
-/vaultleaderboards reload      - Reload configuration
-/vaultleaderboards version     - Check for updates
-/vaultleaderboards status      - Database connection status
-/vaultleaderboards sync        - Force database synchronization
-```
+`/vl` is short for `/vaultleaderboards`. Each permission is `vaultleaderboards.` plus the command name, for example `vaultleaderboards.top`.
 
-## Permissions
+| Command | Does | Default |
+|---|---|---|
+| `/vl top [page]` | Lists all balances, 10 per page | everyone |
+| `/vl help` | Lists the commands | everyone |
+| `/vl version` | Checks Modrinth for an update | everyone |
+| `/vl status` | Shows tracked players and tests the database connection | op |
+| `/vl sync` | Syncs with the database now | op |
+| `/vl reload` | Reloads `config.yml`, including database settings | op |
 
-- `vaultleaderboards.help` - View help command
-- `vaultleaderboards.reload` - Reload configuration
-- `vaultleaderboards.version` - Check version
-- `vaultleaderboards.*` - Full access (admin)
+## Configuration
 
-## How to Use with Scoreboards
+Formats use [MiniMessage](https://docs.papermc.io/adventure/minimessage/format/):
 
-Add to your scoreboard plugin config:
-```
-%vaultleaderboards_top_1%
-%vaultleaderboards_top_2%
-%vaultleaderboards_top_3%
-%vaultleaderboards_server_average%
-```
+```yaml
+placeholders:
+  top: "<yellow><rank>. <green><player></green> - <aqua>$<balance>"
+  not-available: "<red>N/A</red>"
 
-## Database Setup (Optional)
-
-For cross-server support, create a database:
-```sql
-CREATE DATABASE vaultleaderboards;
+settings:
+  refresh-interval: 60   # seconds
+  top-limit: 10
 ```
 
-Then enable in config.yml and restart your server.
+[config.yml](src/main/resources/config.yml) has every option with its default.
 
-## Support for Scoreboards
+## MySQL
 
-Works with:
-- ✅ TAB
-- ✅ FeatherBoard
-- ✅ Animated Tab
-- ✅ Any scoreboard plugin that supports PlaceholderAPI
+Optional. Use it to share one leaderboard between servers, or to get the top earner placeholders. MariaDB works too.
 
-## Building from Source
+1. Create a database: `CREATE DATABASE vaultleaderboards;`
+2. Fill in the `database` section of `config.yml` and set `enabled: true`
+3. Run `/vl reload`, then `/vl status` to check the connection
+
+The plugin creates its own tables. Earnings count from the moment you connect. If the database goes down, the last leaderboard stays up until it is back.
+
+> [!NOTE]
+> There is one balance per player. Servers that share a database should also share an economy, otherwise they overwrite each other's balances.
+
+## Build
 
 ```bash
 git clone https://github.com/GodlyCow203/VaultLeaderboards.git
@@ -160,27 +95,8 @@ cd VaultLeaderboards
 mvn clean package
 ```
 
-The compiled JAR will be in `target/VaultLeaderboards-*.jar`
+The jar ends up in `target/`. You need JDK 21 or newer.
 
 ## License
 
-This project is licensed under the MIT License - see LICENSE file for details.
-
-## Author
-
-- **_GodlyCow** - Main Developer
-
-## Support & Issues
-
-Found a bug? Have a feature request? Open an issue on [GitHub Issues](https://github.com/GodlyCow203/VaultLeaderboards/issues)
-
-## Contributing
-
-Contributions are welcome! Feel free to submit pull requests.
-
----
-
-**Version:** 1.6  
-**Last Updated:** 2026  
-**Java:** 21+  
-**Spigot/Paper:** 1.20+
+[MIT](LICENSE)
